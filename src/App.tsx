@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Camera, Copy, Heart, Link2, Mic, MicOff, Video, VideoOff, X } from 'lucide-react'
 import { jsPDF } from 'jspdf'
-import Peer, { type MediaConnection } from 'peerjs'
+import Peer, { type DataConnection, type MediaConnection } from 'peerjs'
 import './App.css'
 
 type Screen = 'home' | 'create' | 'waiting' | 'booth' | 'result'
@@ -11,6 +11,40 @@ type EffectPack = {
   name: string
   description: string
   filter: string
+}
+
+type RoomMessage =
+  | { type: 'hello'; name: string }
+  | { type: 'capture'; poseIndex: number }
+  | { type: 'photo-start'; transferId: string; poseIndex: number; chunkCount: number; senderName: string }
+  | { type: 'photo-chunk'; transferId: string; chunkIndex: number; content: string }
+  | { type: 'retake' }
+
+type PhotoTransfer = {
+  poseIndex: number
+  senderName: string
+  chunks: (string | undefined)[]
+}
+
+const photoChunkSize = 48_000
+
+const isRoomMessage = (value: unknown): value is RoomMessage => {
+  if (typeof value !== 'object' || value === null || !('type' in value)) return false
+  const message = value as Record<string, unknown>
+  if (message.type === 'hello') return typeof message.name === 'string'
+  if (message.type === 'capture') return Number.isInteger(message.poseIndex) && Number(message.poseIndex) >= 0 && Number(message.poseIndex) < 8
+  if (message.type === 'photo-start') {
+    return typeof message.transferId === 'string'
+      && Number.isInteger(message.poseIndex) && Number(message.poseIndex) >= 0 && Number(message.poseIndex) < 8
+      && Number.isInteger(message.chunkCount) && Number(message.chunkCount) > 0 && Number(message.chunkCount) <= 256
+      && typeof message.senderName === 'string'
+  }
+  if (message.type === 'photo-chunk') {
+    return typeof message.transferId === 'string'
+      && Number.isInteger(message.chunkIndex) && Number(message.chunkIndex) >= 0 && Number(message.chunkIndex) < 256
+      && typeof message.content === 'string' && message.content.length <= photoChunkSize
+  }
+  return message.type === 'retake'
 }
 
 const getRoomFromLocation = () => {
@@ -61,12 +95,15 @@ function App() {
   const [peerReady, setPeerReady] = useState(false)
   const [roomError, setRoomError] = useState('')
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null)
+  const [remoteName, setRemoteName] = useState('')
+  const [dataConnected, setDataConnected] = useState(false)
   const [cameraOn, setCameraOn] = useState(true)
   const [micOn, setMicOn] = useState(true)
   const [activeEffect, setActiveEffect] = useState(effectPacks[0].id)
   const [poseIndex, setPoseIndex] = useState(0)
   const [countdown, setCountdown] = useState<number | null>(null)
   const [photos, setPhotos] = useState<(string | null)[]>(Array(8).fill(null))
+  const [friendPhotos, setFriendPhotos] = useState<(string | null)[]>(Array(8).fill(null))
   const [cameraError, setCameraError] = useState('')
   const [joined, setJoined] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
@@ -75,13 +112,22 @@ function App() {
   const peerRef = useRef<Peer | null>(null)
   const pendingCallRef = useRef<MediaConnection | null>(null)
   const activeCallRef = useRef<MediaConnection | null>(null)
+  const dataConnectionRef = useRef<DataConnection | null>(null)
+  const photosRef = useRef<(string | null)[]>(Array(8).fill(null))
+  const friendPhotosRef = useRef<(string | null)[]>(Array(8).fill(null))
+  const photoTransfersRef = useRef(new Map<string, PhotoTransfer>())
+  const captureTimerRef = useRef<number | null>(null)
   const selectedEffect = effectPacks.find(effect => effect.id === activeEffect) ?? effectPacks[0]
   const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${sessionId}`
+  const bothConnected = joined && dataConnected
+  const allPhotosReady = photos.every(Boolean) && friendPhotos.every(Boolean)
 
   useEffect(() => {
     return () => {
+      if (captureTimerRef.current !== null) window.clearInterval(captureTimerRef.current)
       activeCallRef.current?.close()
       pendingCallRef.current?.close()
+      dataConnectionRef.current?.close()
       peerRef.current?.destroy()
       streamRef.current?.getTracks().forEach(track => track.stop())
     }
@@ -115,6 +161,180 @@ function App() {
     }
   }, [micOn])
 
+  const sendPhoto = (index: number, photo: string) => {
+    const connection = dataConnectionRef.current
+    if (!connection?.open) return
+
+    const transferId = crypto.randomUUID()
+    const chunks = Array.from({ length: Math.ceil(photo.length / photoChunkSize) }, (_, chunkIndex) => (
+      photo.slice(chunkIndex * photoChunkSize, (chunkIndex + 1) * photoChunkSize)
+    ))
+    try {
+      connection.send({
+        type: 'photo-start',
+        transferId,
+        poseIndex: index,
+        chunkCount: chunks.length,
+        senderName: yourName.trim() || 'FRIEND',
+      } satisfies RoomMessage)
+      chunks.forEach((content, chunkIndex) => {
+        connection.send({ type: 'photo-chunk', transferId, chunkIndex, content } satisfies RoomMessage)
+      })
+    } catch (error) {
+      setRoomError(error instanceof Error ? `Could not share the photo: ${error.message}` : 'Could not share the photo.')
+    }
+  }
+
+  const saveLocalPhoto = (index: number, photo: string) => {
+    const nextPhotos = [...photosRef.current]
+    nextPhotos[index] = photo
+    photosRef.current = nextPhotos
+    setPhotos(nextPhotos)
+    sendPhoto(index, photo)
+  }
+
+  const resetStrip = (notifyFriend: boolean) => {
+    if (captureTimerRef.current !== null) window.clearInterval(captureTimerRef.current)
+    captureTimerRef.current = null
+    photoTransfersRef.current.clear()
+    const emptyPhotos = Array<string | null>(8).fill(null)
+    photosRef.current = emptyPhotos
+    friendPhotosRef.current = emptyPhotos
+    setPhotos(emptyPhotos)
+    setFriendPhotos(emptyPhotos)
+    setPoseIndex(0)
+    setCountdown(null)
+    if (notifyFriend && dataConnectionRef.current?.open) {
+      try {
+        dataConnectionRef.current.send({ type: 'retake' } satisfies RoomMessage)
+      } catch (error) {
+        setRoomError(error instanceof Error ? `Could not sync the retake: ${error.message}` : 'Could not sync the retake.')
+      }
+    }
+  }
+
+  const capturePoseAt = (index: number, notifyFriend: boolean) => {
+    if (index < 0 || index >= 8 || photosRef.current[index] || captureTimerRef.current !== null) return
+    const connection = dataConnectionRef.current
+    if (notifyFriend) {
+      if (!connection?.open) {
+        setRoomError('Wait for your friend to connect before taking a shared photo.')
+        return
+      }
+      try {
+        connection.send({ type: 'capture', poseIndex: index } satisfies RoomMessage)
+      } catch (error) {
+        setRoomError(error instanceof Error ? `Could not sync the capture: ${error.message}` : 'Could not sync the capture.')
+        return
+      }
+    }
+
+    let value = 3
+    setCountdown(value)
+    const timer = window.setInterval(() => {
+      value -= 1
+      if (value > 0) {
+        setCountdown(value)
+        return
+      }
+      window.clearInterval(timer)
+      captureTimerRef.current = null
+      setCountdown(null)
+
+      const canvas = document.createElement('canvas')
+      canvas.width = 900
+      canvas.height = 1125
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        setRoomError('This browser could not capture the photo.')
+        return
+      }
+      ctx.fillStyle = '#eae6dc'
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      const video = videoRef.current
+      if (video?.videoWidth) {
+        ctx.save()
+        ctx.translate(canvas.width, 0)
+        ctx.scale(-1, 1)
+        ctx.filter = selectedEffect.filter
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+        ctx.restore()
+        saveLocalPhoto(index, canvas.toDataURL('image/jpeg', 0.84))
+        setPoseIndex(current => Math.max(current, index + 1))
+      } else {
+        const img = new Image()
+        img.crossOrigin = 'anonymous'
+        img.onload = () => {
+          ctx.save()
+          ctx.filter = selectedEffect.filter
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+          ctx.restore()
+          saveLocalPhoto(index, canvas.toDataURL('image/jpeg', 0.84))
+          setPoseIndex(current => Math.max(current, index + 1))
+        }
+        img.onerror = () => setCameraError('Could not load a photo for this pose. Please retry.')
+        img.src = demoPhotos[index]
+      }
+    }, 850)
+    captureTimerRef.current = timer
+  }
+
+  const receiveRoomMessage = (message: RoomMessage) => {
+    if (message.type === 'hello') {
+      setRemoteName(message.name)
+    } else if (message.type === 'capture') {
+      capturePoseAt(message.poseIndex, false)
+    } else if (message.type === 'retake') {
+      resetStrip(false)
+      setScreen('booth')
+    } else if (message.type === 'photo-start') {
+      photoTransfersRef.current.set(message.transferId, {
+        poseIndex: message.poseIndex,
+        senderName: message.senderName,
+        chunks: Array<string | undefined>(message.chunkCount).fill(undefined),
+      })
+    } else {
+      const transfer = photoTransfersRef.current.get(message.transferId)
+      if (!transfer || message.chunkIndex >= transfer.chunks.length) return
+      transfer.chunks[message.chunkIndex] = message.content
+      if (transfer.chunks.every(chunk => typeof chunk === 'string')) {
+        const nextPhotos = [...friendPhotosRef.current]
+        nextPhotos[transfer.poseIndex] = transfer.chunks.join('')
+        friendPhotosRef.current = nextPhotos
+        setFriendPhotos(nextPhotos)
+        setRemoteName(transfer.senderName)
+        photoTransfersRef.current.delete(message.transferId)
+      }
+    }
+  }
+
+  const registerDataConnection = (connection: DataConnection) => {
+    dataConnectionRef.current = connection
+    connection.on('open', () => {
+      setDataConnected(true)
+      try {
+        connection.send({ type: 'hello', name: yourName.trim() || 'FRIEND' } satisfies RoomMessage)
+      } catch (error) {
+        setRoomError(error instanceof Error ? `Could not announce this room: ${error.message}` : 'Could not announce this room.')
+      }
+      photosRef.current.forEach((photo, index) => {
+        if (photo) sendPhoto(index, photo)
+      })
+    })
+    connection.on('data', data => {
+      if (!isRoomMessage(data)) {
+        setRoomError('The room received an invalid message. Reopen the invite link to reconnect.')
+        return
+      }
+      receiveRoomMessage(data)
+    })
+    connection.on('close', () => {
+      if (dataConnectionRef.current === connection) dataConnectionRef.current = null
+      setDataConnected(false)
+    })
+    connection.on('error', error => setRoomError(`The photo connection failed: ${error.message}`))
+  }
+
   const startCamera = async (): Promise<MediaStream | null> => {
     setCameraError('')
     try {
@@ -142,10 +362,13 @@ function App() {
     setPeerReady(false)
     setRoomError('')
     setJoined(false)
+    setDataConnected(false)
+    setRemoteName(partnerName.trim() || 'FRIEND')
     try {
       const peer = new Peer(`together-${id}`)
       peerRef.current = peer
       peer.on('open', () => setPeerReady(true))
+      peer.on('connection', registerDataConnection)
       peer.on('call', call => {
         pendingCallRef.current = call
         call.on('stream', stream => {
@@ -192,6 +415,8 @@ function App() {
         const peer = new Peer()
         peerRef.current = peer
         peer.on('open', () => {
+          const connection = peer.connect(`together-${sessionId}`, { reliable: true })
+          registerDataConnection(connection)
           const call = peer.call(`together-${sessionId}`, stream)
           if (!call) {
             setRoomError('Could not reach this room. Ask your person to reopen the booth and try again.')
@@ -219,70 +444,45 @@ function App() {
   }
 
   const capturePose = () => {
-    if (countdown !== null || poseIndex >= 8) return
-    let value = 3
-    setCountdown(value)
-    const timer = window.setInterval(() => {
-      value -= 1
-      if (value > 0) {
-        setCountdown(value)
-        return
-      }
-      window.clearInterval(timer)
-      setCountdown(null)
-
-      const canvas = document.createElement('canvas')
-      canvas.width = 900
-      canvas.height = 1125
-      const ctx = canvas.getContext('2d')
-      if (ctx) {
-        ctx.fillStyle = '#eae6dc'
-        ctx.fillRect(0, 0, canvas.width, canvas.height)
-        const video = videoRef.current
-        if (video?.videoWidth) {
-          ctx.save()
-          ctx.translate(canvas.width, 0)
-          ctx.scale(-1, 1)
-          ctx.filter = selectedEffect.filter
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-          ctx.restore()
-          setPhotos(current => current.map((photo, index) => index === poseIndex ? canvas.toDataURL('image/jpeg', 0.92) : photo))
-        } else {
-          const img = new Image()
-          img.crossOrigin = 'anonymous'
-          img.onload = () => {
-            ctx.save()
-            ctx.filter = selectedEffect.filter
-            ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
-            ctx.restore()
-            setPhotos(current => current.map((photo, index) => index === poseIndex ? canvas.toDataURL('image/jpeg', 0.92) : photo))
-          }
-          img.src = demoPhotos[poseIndex]
-        }
-      }
-      setPoseIndex(current => Math.min(current + 1, 8))
-    }, 850)
+    if (!bothConnected) {
+      setRoomError('Wait until both cameras and the photo connection are ready.')
+      return
+    }
+    capturePoseAt(poseIndex, true)
   }
 
-  const goToResult = () => setScreen('result')
+  const goToResult = () => {
+    if (!allPhotosReady) {
+      setRoomError('Wait until all eight photos from both sides have synced.')
+      return
+    }
+    setScreen('result')
+  }
 
   const leaveSession = () => {
+    if (captureTimerRef.current !== null) window.clearInterval(captureTimerRef.current)
+    captureTimerRef.current = null
     activeCallRef.current?.close()
     activeCallRef.current = null
     pendingCallRef.current?.close()
     pendingCallRef.current = null
+    dataConnectionRef.current?.close()
+    dataConnectionRef.current = null
     peerRef.current?.destroy()
     peerRef.current = null
     streamRef.current?.getTracks().forEach(track => track.stop())
     streamRef.current = null
+    photoTransfersRef.current.clear()
     setRemoteStream(null)
+    setRemoteName('')
     setJoined(false)
     setPeerReady(false)
+    setDataConnected(false)
     setRoomError('')
     setCameraError('')
     setIsGuest(false)
     setSessionId('')
-    setPhotos(Array(8).fill(null))
+    resetStrip(false)
     setPoseIndex(0)
     window.history.replaceState(null, '', `${window.location.pathname}${window.location.hash}`)
     setScreen('home')
@@ -291,44 +491,70 @@ function App() {
   const downloadStrip = (format: 'jpeg' | 'png' | 'pdf') => {
     const canvas = document.createElement('canvas')
     canvas.width = 1200
-    canvas.height = 1800
+    const columnWidth = 540
+    const photoWidth = 432
+    const photoHeight = 540
+    const firstRowY = 190
+    const rowGap = 26
+    canvas.height = firstRowY + 8 * (photoHeight + rowGap) + 70
     const ctx = canvas.getContext('2d')
-    if (!ctx) return
+    if (!ctx) {
+      setRoomError('This browser could not prepare the photo strip.')
+      return
+    }
     ctx.fillStyle = '#f8f5ed'
     ctx.fillRect(0, 0, canvas.width, canvas.height)
-    let pending = 0
+    ctx.fillStyle = '#171717'
+    ctx.font = '700 38px Georgia'
+    ctx.textAlign = 'center'
+    ctx.fillText(sessionTitle || 'OUR LITTLE MEMORY', 600, 62)
+    ctx.font = '18px Arial'
+    ctx.fillText(`${new Date().toLocaleDateString()}  ·  8 shared poses`, 600, 98)
+    ctx.font = '700 16px Arial'
+    ctx.fillText(yourName || 'YOU', 40 + columnWidth / 2, 150, columnWidth)
+    ctx.fillText(remoteName || partnerName || 'FRIEND', 620 + columnWidth / 2, 150, columnWidth)
+
+    let pending = 16
     const finished = () => {
       pending -= 1
       if (pending > 0) return
       if (format === 'pdf') {
-        const pdf = new jsPDF({ orientation: 'portrait', unit: 'px', format: [600, 900] })
-        pdf.addImage(canvas.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, 600, 900)
+        const pdf = new jsPDF({ orientation: 'portrait', unit: 'px', format: [600, canvas.height / 2] })
+        pdf.addImage(canvas.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, 600, canvas.height / 2)
         pdf.save(`together-${sessionId || 'memory'}.pdf`)
       } else {
         const a = document.createElement('a')
         a.download = `together-${sessionId || 'memory'}.${format}`
-        a.href = canvas.toDataURL(`image/${format}`, 0.95)
+        a.href = canvas.toDataURL(format === 'jpeg' ? 'image/jpeg' : 'image/png', 0.95)
         a.click()
       }
     }
-    const rendered = photos.map(photo => photo || demoPhotos[photos.indexOf(photo)])
-    ctx.fillStyle = '#171717'
-    ctx.font = '700 38px Georgia'
-    ctx.textAlign = 'center'
-    ctx.fillText(sessionTitle || 'OUR LITTLE MEMORY', 600, 82)
-    ctx.font = '18px Arial'
-    ctx.fillText(`${yourName || 'YOU'}  +  ${partnerName || 'YOUR PERSON'}  ·  ${new Date().toLocaleDateString()}`, 600, 118)
-    for (let i = 0; i < 8; i += 1) {
-      pending += 1
+    const drawPlaceholder = (x: number, y: number) => {
+      ctx.fillStyle = '#eae6dc'
+      ctx.fillRect(x, y, photoWidth, photoHeight)
+      ctx.fillStyle = '#77736c'
+      ctx.font = '12px Arial'
+      ctx.fillText('PHOTO UNAVAILABLE', x + photoWidth / 2, y + photoHeight / 2)
+      finished()
+    }
+    const drawPhoto = (photo: string | null, x: number, y: number) => {
+      if (!photo) {
+        drawPlaceholder(x, y)
+        return
+      }
       const img = new Image()
-      img.crossOrigin = 'anonymous'
       img.onload = () => {
-        const col = i % 2
-        const row = Math.floor(i / 2)
-        ctx.drawImage(img, 72 + col * 578, 150 + row * 385, 528, 350)
+        ctx.drawImage(img, x, y, photoWidth, photoHeight)
         finished()
       }
-      img.src = rendered[i]
+      img.onerror = () => drawPlaceholder(x, y)
+      img.src = photo
+    }
+
+    for (let index = 0; index < 8; index += 1) {
+      const y = firstRowY + index * (photoHeight + rowGap)
+      drawPhoto(photos[index], 94, y)
+      drawPhoto(friendPhotos[index], 674, y)
     }
   }
 
@@ -430,6 +656,11 @@ function App() {
               <div className="heart-loader"><Heart fill="currentColor" /></div>
               <p className="eyebrow">{isGuest ? 'YOUR INVITATION' : joined ? 'YOU’RE BOTH HERE' : 'YOUR ROOM IS READY'}</p>
               <h2>{isGuest ? 'Your person saved you a spot.' : joined ? 'Let’s make some memories.' : 'Waiting for your person...'}</h2>
+              {isGuest && (
+                <label className="guest-name">Your name
+                  <input value={yourName} onChange={event => setYourName(event.target.value)} placeholder="What should we call you?" />
+                </label>
+              )}
               <div className="invite-row">
                 <div>
                   <small>{isGuest ? 'ROOM CODE' : 'INVITE LINK'}</small>
@@ -453,7 +684,7 @@ function App() {
           <motion.section className="booth-screen" key="booth" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
             <header className="booth-header">
               <button className="brand" onClick={leaveSession}>TOGETHER.</button>
-              <div className="room-status"><span /> {sessionId || 'PRIVATE ROOM'} <small>{joined ? 'CONNECTED' : isGuest || peerReady ? 'WAITING' : 'CONNECTING'}</small></div>
+              <div className="room-status"><span /> {sessionId || 'PRIVATE ROOM'} <small>{bothConnected ? 'CONNECTED' : isGuest || peerReady ? 'WAITING' : 'CONNECTING'}</small></div>
               <button className="leave" onClick={leaveSession}>Leave</button>
             </header>
             <div className="booth-layout">
@@ -488,23 +719,49 @@ function App() {
                 {roomError && <p className="room-error" role="alert">{roomError}</p>}
               </aside>
               <main className="pose-panel">
-                <div className="pose-heading"><p>8 POSES TOGETHER</p><span>{String(Math.min(poseIndex + 1, 8)).padStart(2, '0')} / 08</span></div>
+                <div className="pose-heading">
+                  <p>8 SHARED POSES</p>
+                  <span>{String(Math.min(poseIndex + 1, 8)).padStart(2, '0')} / 08 · {friendPhotos.filter(Boolean).length} FRIEND PHOTOS</span>
+                </div>
                 <div className="pose-grid">
-                  {photos.map((photo, index) => (
-                    <button className={`pose-cell ${index === poseIndex ? 'current' : ''}`} key={index} onClick={() => index === poseIndex && capturePose()}>
-                      {photo ? <img src={photo} alt={`Pose ${index + 1}`} /> : <span>{String(index + 1).padStart(2, '0')}</span>}
-                    </button>
-                  ))}
+                  {photos.map((photo, index) => {
+                    const friendPhoto = friendPhotos[index]
+                    return (
+                      <button
+                        className={`pose-cell ${index === poseIndex ? 'current' : ''}`}
+                        key={index}
+                        onClick={capturePose}
+                        disabled={!bothConnected || countdown !== null || index !== poseIndex}
+                        aria-label={`Capture shared pose ${index + 1}`}
+                      >
+                        <span className="pose-number">{String(index + 1).padStart(2, '0')}</span>
+                        <div className="pose-pair">
+                          <div className="pose-person">
+                            {photo ? <img src={photo} alt={`${yourName || 'Your'} photo, pose ${index + 1}`} /> : <span>YOU</span>}
+                            <small>{yourName || 'YOU'}</small>
+                          </div>
+                          <div className="pose-person">
+                            {friendPhoto ? <img src={friendPhoto} alt={`${remoteName || 'Friend'} photo, pose ${index + 1}`} /> : <span>FRIEND</span>}
+                            <small>{remoteName || partnerName || 'FRIEND'}</small>
+                          </div>
+                        </div>
+                      </button>
+                    )
+                  })}
                 </div>
                 <div className="pose-footer">
                   <div>
                     <small>{poseIndex < 8 ? `POSE ${String(poseIndex + 1).padStart(2, '0')}` : 'ALL EIGHT MOMENTS'}</small>
-                    <strong>{poseIndex < 8 ? poses[poseIndex] : 'Your photo strip is ready.'}</strong>
+                    <strong>{poseIndex < 8 ? poses[poseIndex] : allPhotosReady ? 'Your shared photo strip is ready.' : 'Syncing both photo strips...'}</strong>
                   </div>
                   {poseIndex < 8 ? (
-                    <button className="capture-button" onClick={capturePose} disabled={countdown !== null}>{countdown ? countdown : 'Capture'} <Camera /></button>
+                    <button className={`capture-button ${countdown !== null ? 'counting' : ''}`} onClick={capturePose} disabled={!bothConnected || countdown !== null}>
+                      {countdown ?? (bothConnected ? 'Capture both' : 'Connecting')} <Camera />
+                    </button>
                   ) : (
-                    <button className="capture-button" onClick={goToResult}>Finish <Heart /></button>
+                    <button className="capture-button" onClick={goToResult} disabled={!allPhotosReady}>
+                      {allPhotosReady ? 'Finish' : 'Syncing'} <Heart />
+                    </button>
                   )}
                 </div>
               </main>
@@ -522,20 +779,35 @@ function App() {
               <div className="result-copy">
                 <p className="eyebrow">THE MOMENT IS YOURS</p>
                 <h2>Look what<br /><em>we made.</em></h2>
-                <p>Eight little memories, saved from two places.</p>
+                <p>Eight shared moments, with both of you side by side.</p>
                 <div className="download-actions">
                   <button className="primary" onClick={() => downloadStrip('png')}>Download PNG <span>↓</span></button>
                   <button onClick={() => downloadStrip('jpeg')}>JPEG</button>
                   <button onClick={() => downloadStrip('pdf')}>Printable PDF</button>
                 </div>
-                <button className="retake" onClick={() => { setPoseIndex(0); setPhotos(Array(8).fill(null)); setScreen('booth') }}>Retake the photo strip</button>
+                <button className="retake" onClick={() => { resetStrip(true); setScreen('booth') }}>Retake the photo strip</button>
               </div>
               <div className="final-strip">
                 <div className="final-strip-title">{sessionTitle || 'OUR LITTLE MEMORY'}</div>
-                <div className="final-grid">
-                  {photos.map((photo, index) => <img key={index} src={photo || demoPhotos[index]} alt={`Final pose ${index + 1}`} />)}
+                <div className="final-side-labels">
+                  <span>{yourName || 'YOU'}</span>
+                  <span>{remoteName || partnerName || 'FRIEND'}</span>
                 </div>
-                <div className="final-strip-footer">{yourName || 'YOU'} + {partnerName || 'YOUR PERSON'} <span>{new Date().toLocaleDateString()}</span></div>
+                <div className="final-grid">
+                  {photos.map((photo, index) => (
+                    <div className="final-pair" key={index}>
+                      <div className="final-photo">
+                        {photo ? <img src={photo} alt={`${yourName || 'Your'} photo, pose ${index + 1}`} /> : <span>PHOTO NOT AVAILABLE</span>}
+                        <small>{String(index + 1).padStart(2, '0')}</small>
+                      </div>
+                      <div className="final-photo">
+                        {friendPhotos[index] ? <img src={friendPhotos[index]} alt={`${remoteName || 'Friend'} photo, pose ${index + 1}`} /> : <span>PHOTO NOT AVAILABLE</span>}
+                        <small>{String(index + 1).padStart(2, '0')}</small>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="final-strip-footer">{yourName || 'YOU'} + {remoteName || partnerName || 'FRIEND'} <span>{new Date().toLocaleDateString()}</span></div>
               </div>
             </div>
           </motion.section>

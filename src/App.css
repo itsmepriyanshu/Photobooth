@@ -1,5 +1,5 @@
 :root { --paper: #f5f2e9; --ink: #171717; --muted: #77736c; --line: #d9d4c9; --accent: #a58b70; }
-.app { min-height: 100vh; background: var(--paper); overflow: hidden; }
+.app { min-height: 100vh; background: var(--paper); }
 .navbar { height: 82px; max-width: 1320px; margin: auto; padding: 0 36px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); }
 .brand { border: 0; background: none; color: var(--ink); font-size: 18px; font-weight: 700; letter-spacing: -.7px; cursor: pointer; }
 .nav-links { display: flex; align-items: center; gap: 34px; }
@@ -54,6 +54,8 @@
 .create-card input:focus { border-color: var(--ink); }
 .full { width: 100%; margin-top: 10px; }
 .waiting-card { width: min(560px, calc(100% - 40px)); text-align: center; }
+.guest-name { display: block; margin: 0 0 16px; color: var(--muted); font-size: 11px; text-align: left; }
+.guest-name input { width: 100%; height: 40px; margin-top: 6px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--ink); outline: none; }
 .heart-loader { width: 82px; height: 82px; margin: 0 auto 24px; border: 1px solid var(--line); border-radius: 50%; display: grid; place-items: center; color: #a58b70; animation: pulse 1.8s infinite; }
 .heart-loader svg { width: 24px; }
 @keyframes pulse { 50% { transform: scale(1.08); box-shadow: 0 0 0 12px rgba(165,139,112,.06); } }
@@ -75,8 +77,8 @@
 .room-status > span { width: 7px; height: 7px; display: inline-block; margin-right: 7px; border-radius: 50%; background: #6c8068; }
 .room-status small { margin-left: 10px; color: #6c8068; }
 .leave { justify-self: end; border: 0; background: none; text-decoration: underline; text-underline-offset: 4px; cursor: pointer; }
-.booth-layout { max-width: 1320px; min-height: calc(100vh - 70px); margin: auto; display: grid; grid-template-columns: 42% 58%; }
-.camera-panel { padding: 26px; border-right: 1px solid var(--line); }
+.booth-layout { max-width: 1320px; min-height: calc(100vh - 70px); margin: auto; display: grid; grid-template-columns: minmax(0, 42%) minmax(0, 58%); }
+.camera-panel { min-width: 0; padding: 26px; border-right: 1px solid var(--line); }
 .camera-frame { height: clamp(280px, calc(100vh - 350px), 580px); min-height: 280px; background: #262724; position: relative; overflow: hidden; }
 .camera-frame video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
 .camera-frame .remote-preview { position: absolute; right: 14px; bottom: 14px; width: 130px; height: 170px; border: 3px solid var(--paper); transform: scaleX(-1); display: none; }
@@ -97,23 +99,29 @@
 .effect-option strong { font-size: 9px; white-space: nowrap; }
 .effect-option small { color: var(--muted); font-size: 8px; white-space: nowrap; }
 .room-error { padding: 0 4px; }
-.pose-panel { padding: 26px 34px 20px; display: grid; grid-template-rows: 42px minmax(0, 1fr) 92px; }
+.pose-panel { min-width: 0; padding: 26px 34px 20px; display: grid; grid-template-rows: 42px minmax(0, 1fr) 92px; }
 .pose-heading { display: flex; justify-content: space-between; align-items: start; font-size: 9px; letter-spacing: 1.5px; }
 .pose-heading p { margin: 0; }
-.pose-heading span { color: var(--muted); }
-.pose-grid { width: min(100%, 590px); justify-self: center; display: grid; grid-template-columns: repeat(2, 1fr); grid-template-rows: repeat(4, 1fr); gap: 8px; }
-.pose-cell { min-height: 0; border: 1px solid #2b2b29; background: #242522; color: #aaa89f; display: grid; place-items: center; cursor: pointer; overflow: hidden; }
+.pose-heading span { max-width: 60%; color: var(--muted); font-size: 8px; text-align: right; }
+.pose-grid { width: 100%; min-height: 0; display: flex; gap: 8px; overflow-x: auto; overflow-y: hidden; padding: 0 2px 10px; overscroll-behavior-x: contain; scrollbar-width: thin; }
+.pose-cell { position: relative; flex: 0 0 clamp(175px, 30vw, 225px); min-height: 0; padding: 24px 8px 8px; border: 1px solid #2b2b29; background: #242522; color: #aaa89f; cursor: pointer; overflow: hidden; }
 .pose-cell.current { box-shadow: inset 0 0 0 3px var(--accent); }
-.pose-cell img { width: 100%; height: 100%; object-fit: cover; }
-.pose-cell span { font: 500 28px 'Cormorant Garamond', serif; }
+.pose-cell:disabled { cursor: default; }
+.pose-number { position: absolute; top: 6px; left: 9px; color: #ddd8cb; font-size: 9px; letter-spacing: 1px; }
+.pose-pair { height: 100%; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.pose-person { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 5px; }
+.pose-person img, .pose-person > span { width: 100%; min-height: 0; flex: 1; object-fit: cover; }
+.pose-person > span { display: grid; place-items: center; background: #343531; color: #aaa89f; font: 500 14px 'Cormorant Garamond', serif; }
+.pose-person small { overflow: hidden; color: #ddd8cb; font-size: 8px; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
 .pose-footer { display: flex; align-items: end; justify-content: space-between; }
 .pose-footer div { display: flex; flex-direction: column; }
 .pose-footer small { margin-bottom: 5px; color: var(--muted); font-size: 8px; letter-spacing: 1.5px; }
 .pose-footer strong { font: 600 23px 'Cormorant Garamond', serif; }
-.capture-button { min-width: 150px; height: 48px; border: 0; background: var(--ink); color: white; display: flex; align-items: center; justify-content: center; gap: 18px; text-transform: uppercase; font-size: 10px; letter-spacing: 1px; cursor: pointer; }
+.capture-button { min-width: 150px; height: 48px; padding: 0 12px; border: 0; background: var(--ink); color: white; display: flex; align-items: center; justify-content: center; gap: 12px; text-transform: uppercase; font-size: 10px; letter-spacing: 1px; cursor: pointer; }
 .capture-button svg { width: 16px; }
-.capture-button:disabled { background: #a58b70; font-size: 24px; }
-.result-layout { min-height: calc(100vh - 70px); max-width: 1180px; margin: auto; display: grid; grid-template-columns: 42% 58%; align-items: center; }
+.capture-button:disabled { background: #a58b70; font-size: 10px; cursor: not-allowed; }
+.capture-button.counting { font-size: 24px; }
+.result-layout { min-height: calc(100vh - 70px); max-width: 1180px; margin: auto; padding: 30px 0 50px; display: grid; grid-template-columns: minmax(0, 42%) minmax(0, 58%); align-items: start; }
 .result-copy { padding: 40px; }
 .result-copy h2 { font-size: 68px; }
 .result-copy > p:not(.eyebrow) { color: var(--muted); font-size: 13px; }
@@ -121,10 +129,16 @@
 .download-actions .primary { grid-row: 1 / 3; }
 .download-actions button:not(.primary) { height: 48px; border: 1px solid var(--line); background: var(--paper); font-size: 9px; cursor: pointer; }
 .retake { margin-top: 18px; border: 0; border-bottom: 1px solid var(--ink); background: none; padding: 4px 0; font-size: 10px; cursor: pointer; }
-.final-strip { width: 430px; height: 640px; margin: auto; padding: 18px 18px 14px; background: #faf8f1; box-shadow: 0 20px 60px rgba(55,48,38,.12); transform: rotate(-1deg); }
+.final-strip { width: min(430px, 100%); max-height: calc(100vh - 110px); margin: 0 auto; padding: 18px 18px 14px; overflow-y: auto; overscroll-behavior-y: contain; background: #faf8f1; box-shadow: 0 20px 60px rgba(55,48,38,.12); scrollbar-width: thin; }
 .final-strip-title { height: 38px; display: grid; place-items: center; font: 600 12px 'Cormorant Garamond', serif; letter-spacing: 1px; }
-.final-grid { height: 550px; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: repeat(4, 1fr); gap: 5px; }
-.final-grid img { width: 100%; height: 100%; object-fit: cover; }
+.final-side-labels, .final-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.final-side-labels { margin: 0 0 8px; color: var(--muted); font-size: 8px; font-weight: 700; letter-spacing: 1px; text-align: center; text-transform: uppercase; }
+.final-grid { display: flex; flex-direction: column; gap: 8px; }
+.final-pair { min-width: 0; }
+.final-photo { position: relative; min-width: 0; aspect-ratio: 4 / 5; overflow: hidden; background: #eae6dc; }
+.final-photo img { width: 100%; height: 100%; object-fit: cover; }
+.final-photo > span { position: absolute; inset: 0; display: grid; place-items: center; padding: 8px; color: var(--muted); font-size: 8px; text-align: center; }
+.final-photo small { position: absolute; right: 6px; bottom: 5px; color: white; font-size: 8px; text-shadow: 0 1px 4px #000; }
 .final-strip-footer { height: 34px; display: flex; align-items: end; justify-content: space-between; font-size: 8px; text-transform: uppercase; letter-spacing: 1px; }
 
 @media (max-width: 900px) {
@@ -143,17 +157,17 @@
   .story-section h2 { font-size: 42px; }
   .booth-header { grid-template-columns: 1fr auto; }
   .room-status { display: none; }
-  .booth-layout { grid-template-columns: 1fr; }
+  .booth-layout { grid-template-columns: minmax(0, 1fr); }
   .camera-panel { padding: 14px; border-right: 0; border-bottom: 1px solid var(--line); }
   .camera-frame { height: 38vh; min-height: 230px; }
   .camera-controls { height: 68px; }
   .effect-list { padding-bottom: 10px; }
-  .pose-panel { min-height: 570px; padding: 18px 14px; grid-template-rows: 32px 420px 88px; }
-  .pose-grid { width: 100%; height: 420px; }
-  .result-layout { grid-template-columns: 1fr; padding: 30px 20px 60px; }
+  .pose-panel { min-height: 360px; padding: 18px 14px; grid-template-rows: 32px 210px 88px; }
+  .pose-grid { width: 100%; height: 210px; }
+  .result-layout { grid-template-columns: minmax(0, 1fr); padding: 30px 20px 60px; }
   .result-copy { padding: 20px 0 40px; }
   .result-copy h2 { font-size: 54px; }
-  .final-strip { width: min(430px, 90vw); height: 640px; }
+  .final-strip { width: min(430px, 100%); max-height: 70vh; }
 }
 
 @media (max-width: 520px) {
@@ -161,11 +175,11 @@
   .hero-actions { align-items: flex-start; flex-direction: column; }
   .create-card { padding: 40px 24px; }
   .create-card h2 { font-size: 48px; }
-  .invite-row { height: 74px; }
+  .invite-row { min-height: 74px; }
   .invite-row button { font-size: 0; width: 42px; justify-content: center; }
   .invite-row button svg { width: 16px; }
   .pose-footer strong { max-width: 180px; font-size: 19px; }
-  .capture-button { min-width: 112px; }
-  .final-strip { height: 580px; }
-  .final-grid { height: 490px; }
+  .pose-footer { gap: 8px; }
+  .capture-button { min-width: 122px; }
+  .final-strip { width: 90vw; }
 }
