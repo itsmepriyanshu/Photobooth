@@ -1,32 +1,28 @@
-# React + TypeScript + Vite
+# Together Photobooth
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+A two-person photobooth built with React, TypeScript, and Vite.
 
-Currently, two official plugins are available:
+## Run locally
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```sh
+npm install
+npm run dev
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+## Make a shared photo strip
+
+1. Create a room and wait for its invite link to become ready.
+2. Share the link with one person. Opening it takes them directly to the room.
+3. Both people allow camera and microphone access, then join the booth.
+4. Choose an effect pack and capture the eight poses.
+
+Room connections use PeerJS for signaling and WebRTC for peer-to-peer media. Anyone with an invite link can join, so only share it with someone you trust. Camera and microphone access require HTTPS or localhost.
+
+Available capture looks include Natural, Golden hour, Soft glow, Vintage film, Classic noir, and Rose glow. The selected look is applied to each captured photo.
+
+## Build
+
+```sh
+npm run build
+npm run lint
+```

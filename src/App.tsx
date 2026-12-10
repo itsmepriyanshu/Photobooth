@@ -2,9 +2,21 @@ import { useEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Camera, Copy, Heart, Link2, Mic, MicOff, Video, VideoOff, X } from 'lucide-react'
 import { jsPDF } from 'jspdf'
+import Peer, { type MediaConnection } from 'peerjs'
 import './App.css'
 
 type Screen = 'home' | 'create' | 'waiting' | 'booth' | 'result'
+type EffectPack = {
+  id: string
+  name: string
+  description: string
+  filter: string
+}
+
+const getRoomFromLocation = () => {
+  const room = new URLSearchParams(window.location.search).get('room')?.trim()
+  return room && /^[a-zA-Z0-9_-]{1,32}$/.test(room) ? room : ''
+}
 
 const poses = [
   'Look at each other.',
@@ -15,6 +27,15 @@ const poses = [
   'Make a silly face.',
   'Look into the camera.',
   'One last smile, together.',
+]
+
+const effectPacks: EffectPack[] = [
+  { id: 'natural', name: 'Natural', description: 'True to life', filter: 'none' },
+  { id: 'golden', name: 'Golden hour', description: 'Warm + radiant', filter: 'sepia(.24) saturate(1.35) contrast(.96) brightness(1.04)' },
+  { id: 'soft', name: 'Soft glow', description: 'Dreamy + gentle', filter: 'brightness(1.08) contrast(.88) saturate(1.12)' },
+  { id: 'film', name: 'Vintage film', description: 'Faded + nostalgic', filter: 'sepia(.3) contrast(.86) saturate(.82) brightness(1.05)' },
+  { id: 'noir', name: 'Classic noir', description: 'B&W + contrast', filter: 'grayscale(1) contrast(1.15) brightness(.98)' },
+  { id: 'rose', name: 'Rose glow', description: 'Rosy + playful', filter: 'sepia(.1) hue-rotate(320deg) saturate(1.35) brightness(1.05)' },
 ]
 
 const demoPhotos = [
@@ -29,14 +50,20 @@ const demoPhotos = [
 ]
 
 function App() {
-  const [screen, setScreen] = useState<Screen>('home')
+  const [initialRoomId] = useState(getRoomFromLocation)
+  const [screen, setScreen] = useState<Screen>(initialRoomId ? 'waiting' : 'home')
   const [yourName, setYourName] = useState('')
   const [partnerName, setPartnerName] = useState('')
   const [sessionTitle, setSessionTitle] = useState('')
-  const [sessionId, setSessionId] = useState('')
+  const [sessionId, setSessionId] = useState(initialRoomId)
   const [copied, setCopied] = useState(false)
+  const [isGuest, setIsGuest] = useState(Boolean(initialRoomId))
+  const [peerReady, setPeerReady] = useState(false)
+  const [roomError, setRoomError] = useState('')
+  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null)
   const [cameraOn, setCameraOn] = useState(true)
   const [micOn, setMicOn] = useState(true)
+  const [activeEffect, setActiveEffect] = useState(effectPacks[0].id)
   const [poseIndex, setPoseIndex] = useState(0)
   const [countdown, setCountdown] = useState<number | null>(null)
   const [photos, setPhotos] = useState<(string | null)[]>(Array(8).fill(null))
@@ -45,11 +72,32 @@ function App() {
   const videoRef = useRef<HTMLVideoElement>(null)
   const remoteVideoRef = useRef<HTMLVideoElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
-  const [roomChannel, setRoomChannel] = useState<BroadcastChannel | null>(null)
+  const peerRef = useRef<Peer | null>(null)
+  const pendingCallRef = useRef<MediaConnection | null>(null)
+  const activeCallRef = useRef<MediaConnection | null>(null)
+  const selectedEffect = effectPacks.find(effect => effect.id === activeEffect) ?? effectPacks[0]
+  const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${sessionId}`
 
   useEffect(() => {
-    return () => streamRef.current?.getTracks().forEach(track => track.stop())
+    return () => {
+      activeCallRef.current?.close()
+      pendingCallRef.current?.close()
+      peerRef.current?.destroy()
+      streamRef.current?.getTracks().forEach(track => track.stop())
+    }
   }, [])
+
+  useEffect(() => {
+    if (screen === 'booth' && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current
+    }
+  }, [screen])
+
+  useEffect(() => {
+    if (remoteVideoRef.current && remoteStream) {
+      remoteVideoRef.current.srcObject = remoteStream
+    }
+  }, [remoteStream, screen])
 
   useEffect(() => {
     if (!cameraOn) {
@@ -67,7 +115,7 @@ function App() {
     }
   }, [micOn])
 
-  const startCamera = async () => {
+  const startCamera = async (): Promise<MediaStream | null> => {
     setCameraError('')
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -76,8 +124,10 @@ function App() {
       })
       streamRef.current = stream
       if (videoRef.current) videoRef.current.srcObject = stream
+      return stream
     } catch {
       setCameraError('Camera access was denied. Please allow camera and microphone access in browser settings.')
+      return null
     }
   }
 
@@ -86,32 +136,90 @@ function App() {
   const createSession = (event: React.FormEvent) => {
     event.preventDefault()
     if (!yourName.trim()) return
-    const id = Math.random().toString(36).slice(2, 8).toUpperCase()
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, '0')).join('')
     setSessionId(id)
-    const channel = new BroadcastChannel(`together-${id}`)
-    channel.onmessage = event => {
-      if (event.data?.type === 'joined') setJoined(true)
+    setIsGuest(false)
+    setPeerReady(false)
+    setRoomError('')
+    setJoined(false)
+    try {
+      const peer = new Peer(`together-${id}`)
+      peerRef.current = peer
+      peer.on('open', () => setPeerReady(true))
+      peer.on('call', call => {
+        pendingCallRef.current = call
+        call.on('stream', stream => {
+          setRemoteStream(stream)
+          setJoined(true)
+        })
+        call.on('close', () => {
+          setRemoteStream(null)
+          setJoined(false)
+        })
+        call.on('error', error => setRoomError(`The camera connection failed: ${error.message}`))
+        if (streamRef.current) {
+          call.answer(streamRef.current)
+          pendingCallRef.current = null
+        }
+      })
+      peer.on('error', error => setRoomError(`Could not connect to the room: ${error.message}`))
+    } catch {
+      setRoomError('Could not start the room connection. Please try again.')
     }
-    setRoomChannel(channel)
     setScreen('waiting')
   }
 
   const copyLink = async () => {
-    const link = `${window.location.origin}${window.location.pathname}?room=${sessionId}`
-    await navigator.clipboard.writeText(link)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1800)
+    try {
+      await navigator.clipboard.writeText(inviteUrl)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    } catch {
+      setRoomError('Your browser blocked copying. Select and copy the invite link above instead.')
+    }
   }
 
   const enterBooth = async () => {
+    setRoomError('')
     setScreen('booth')
-    setJoined(true)
-    roomChannel?.postMessage({ type: 'joined' })
-    await startCamera()
+    const stream = await startCamera()
+    if (isGuest) {
+      if (!stream) {
+        setRoomError('Allow camera and microphone access, then try joining again.')
+        return
+      }
+      try {
+        const peer = new Peer()
+        peerRef.current = peer
+        peer.on('open', () => {
+          const call = peer.call(`together-${sessionId}`, stream)
+          if (!call) {
+            setRoomError('Could not reach this room. Ask your person to reopen the booth and try again.')
+            return
+          }
+          activeCallRef.current = call
+          call.on('stream', remote => {
+            setRemoteStream(remote)
+            setJoined(true)
+          })
+          call.on('close', () => {
+            setRemoteStream(null)
+            setJoined(false)
+          })
+          call.on('error', error => setRoomError(`The camera connection failed: ${error.message}`))
+        })
+        peer.on('error', error => setRoomError(`Could not join the room: ${error.message}`))
+      } catch {
+        setRoomError('Could not start the camera connection. Please try again.')
+      }
+    } else if (stream && pendingCallRef.current) {
+      pendingCallRef.current.answer(stream)
+      pendingCallRef.current = null
+    }
   }
 
   const capturePose = () => {
-    if (countdown !== null) return
+    if (countdown !== null || poseIndex >= 8) return
     let value = 3
     setCountdown(value)
     const timer = window.setInterval(() => {
@@ -135,26 +243,50 @@ function App() {
           ctx.save()
           ctx.translate(canvas.width, 0)
           ctx.scale(-1, 1)
+          ctx.filter = selectedEffect.filter
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
           ctx.restore()
-          ctx.fillStyle = 'rgba(0,0,0,.08)'
-          ctx.fillRect(0, 0, canvas.width, canvas.height)
+          setPhotos(current => current.map((photo, index) => index === poseIndex ? canvas.toDataURL('image/jpeg', 0.92) : photo))
         } else {
           const img = new Image()
           img.crossOrigin = 'anonymous'
           img.onload = () => {
+            ctx.save()
+            ctx.filter = selectedEffect.filter
             ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+            ctx.restore()
             setPhotos(current => current.map((photo, index) => index === poseIndex ? canvas.toDataURL('image/jpeg', 0.92) : photo))
           }
           img.src = demoPhotos[poseIndex]
         }
-        setPhotos(current => current.map((photo, index) => index === poseIndex ? canvas.toDataURL('image/jpeg', 0.92) : photo))
       }
-      setPoseIndex(current => Math.min(current + 1, 7))
+      setPoseIndex(current => Math.min(current + 1, 8))
     }, 850)
   }
 
   const goToResult = () => setScreen('result')
+
+  const leaveSession = () => {
+    activeCallRef.current?.close()
+    activeCallRef.current = null
+    pendingCallRef.current?.close()
+    pendingCallRef.current = null
+    peerRef.current?.destroy()
+    peerRef.current = null
+    streamRef.current?.getTracks().forEach(track => track.stop())
+    streamRef.current = null
+    setRemoteStream(null)
+    setJoined(false)
+    setPeerReady(false)
+    setRoomError('')
+    setCameraError('')
+    setIsGuest(false)
+    setSessionId('')
+    setPhotos(Array(8).fill(null))
+    setPoseIndex(0)
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.hash}`)
+    setScreen('home')
+  }
 
   const downloadStrip = (format: 'jpeg' | 'png' | 'pdf') => {
     const canvas = document.createElement('canvas')
@@ -293,17 +425,26 @@ function App() {
 
         {screen === 'waiting' && (
           <motion.section className="waiting-screen" key="waiting" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-            <button className="close-button" onClick={() => setScreen('home')} aria-label="Close"><X /></button>
+            <button className="close-button" onClick={leaveSession} aria-label="Close"><X /></button>
             <div className="waiting-card">
               <div className="heart-loader"><Heart fill="currentColor" /></div>
-              <p className="eyebrow">{joined ? 'YOU’RE BOTH HERE' : 'YOUR ROOM IS READY'}</p>
-              <h2>{joined ? 'Let’s make some memories.' : 'Waiting for your person...'}</h2>
+              <p className="eyebrow">{isGuest ? 'YOUR INVITATION' : joined ? 'YOU’RE BOTH HERE' : 'YOUR ROOM IS READY'}</p>
+              <h2>{isGuest ? 'Your person saved you a spot.' : joined ? 'Let’s make some memories.' : 'Waiting for your person...'}</h2>
               <div className="invite-row">
-                <div><small>INVITE LINK</small><strong>{sessionId}</strong></div>
-                <button onClick={copyLink}><Copy /> {copied ? 'Copied' : 'Copy link'}</button>
+                <div>
+                  <small>{isGuest ? 'ROOM CODE' : 'INVITE LINK'}</small>
+                  {isGuest
+                    ? <strong>{sessionId}</strong>
+                    : <input aria-label="Invite link" readOnly value={inviteUrl} onFocus={event => event.currentTarget.select()} />}
+                </div>
+                {!isGuest && <button onClick={copyLink} disabled={!peerReady}><Copy /> {copied ? 'Copied' : peerReady ? 'Copy link' : 'Connecting...'}</button>}
               </div>
-              <button className="primary full" onClick={enterBooth}>{joined ? 'Enter the booth' : 'Preview the booth'} <span>↗</span></button>
-              <button className="cancel" onClick={() => setScreen('home')}>Cancel session</button>
+              {!isGuest && <p className="invite-note">Anyone with this link can join. Share it only with someone you trust.</p>}
+              {roomError && <p className="room-error" role="alert">{roomError}</p>}
+              <button className="primary full" onClick={enterBooth}>
+                {isGuest ? 'Join the booth' : joined ? 'Enter the booth' : 'Preview the booth'} <span>↗</span>
+              </button>
+              <button className="cancel" onClick={leaveSession}>{isGuest ? 'Back to home' : 'Cancel session'}</button>
             </div>
           </motion.section>
         )}
@@ -311,15 +452,15 @@ function App() {
         {screen === 'booth' && (
           <motion.section className="booth-screen" key="booth" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
             <header className="booth-header">
-              <button className="brand" onClick={() => setScreen('home')}>TOGETHER.</button>
-              <div className="room-status"><span /> {sessionId || 'PRIVATE ROOM'} <small>CONNECTED</small></div>
-              <button className="leave" onClick={() => setScreen('home')}>Leave</button>
+              <button className="brand" onClick={leaveSession}>TOGETHER.</button>
+              <div className="room-status"><span /> {sessionId || 'PRIVATE ROOM'} <small>{joined ? 'CONNECTED' : isGuest || peerReady ? 'WAITING' : 'CONNECTING'}</small></div>
+              <button className="leave" onClick={leaveSession}>Leave</button>
             </header>
             <div className="booth-layout">
               <aside className="camera-panel">
                 <div className="camera-frame">
-                  <video ref={videoRef} autoPlay muted playsInline />
-                  <video ref={remoteVideoRef} className="remote-preview" autoPlay playsInline />
+                  <video ref={videoRef} autoPlay muted playsInline style={{ filter: selectedEffect.filter }} />
+                  <video ref={remoteVideoRef} className={`remote-preview ${remoteStream ? 'connected' : ''}`} autoPlay playsInline />
                   {!cameraOn && <div className="camera-off">CAMERA OFF</div>}
                   {cameraError && <div className="camera-error">{cameraError}</div>}
                 </div>
@@ -327,9 +468,27 @@ function App() {
                   <button className={!cameraOn ? 'active-off' : ''} onClick={() => setCameraOn(value => !value)}>{cameraOn ? <Video /> : <VideoOff />}<span>{cameraOn ? 'Camera' : 'Camera off'}</span></button>
                   <button className={!micOn ? 'active-off' : ''} onClick={() => setMicOn(value => !value)}>{micOn ? <Mic /> : <MicOff />}<span>{micOn ? 'Mic' : 'Mic off'}</span></button>
                 </div>
+                <div className="effect-picker" aria-label="Capture effect packs">
+                  <p>CHOOSE YOUR LOOK</p>
+                  <div className="effect-list">
+                    {effectPacks.map(effect => (
+                      <button
+                        key={effect.id}
+                        className={`effect-option ${activeEffect === effect.id ? 'selected' : ''}`}
+                        aria-pressed={activeEffect === effect.id}
+                        onClick={() => setActiveEffect(effect.id)}
+                      >
+                        <span className="effect-swatch" style={{ filter: effect.filter }} />
+                        <strong>{effect.name}</strong>
+                        <small>{effect.description}</small>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {roomError && <p className="room-error" role="alert">{roomError}</p>}
               </aside>
               <main className="pose-panel">
-                <div className="pose-heading"><p>8 POSES TOGETHER</p><span>{String(poseIndex + 1).padStart(2, '0')} / 08</span></div>
+                <div className="pose-heading"><p>8 POSES TOGETHER</p><span>{String(Math.min(poseIndex + 1, 8)).padStart(2, '0')} / 08</span></div>
                 <div className="pose-grid">
                   {photos.map((photo, index) => (
                     <button className={`pose-cell ${index === poseIndex ? 'current' : ''}`} key={index} onClick={() => index === poseIndex && capturePose()}>
@@ -338,8 +497,11 @@ function App() {
                   ))}
                 </div>
                 <div className="pose-footer">
-                  <div><small>POSE {String(poseIndex + 1).padStart(2, '0')}</small><strong>{poses[poseIndex]}</strong></div>
-                  {poseIndex < 7 ? (
+                  <div>
+                    <small>{poseIndex < 8 ? `POSE ${String(poseIndex + 1).padStart(2, '0')}` : 'ALL EIGHT MOMENTS'}</small>
+                    <strong>{poseIndex < 8 ? poses[poseIndex] : 'Your photo strip is ready.'}</strong>
+                  </div>
+                  {poseIndex < 8 ? (
                     <button className="capture-button" onClick={capturePose} disabled={countdown !== null}>{countdown ? countdown : 'Capture'} <Camera /></button>
                   ) : (
                     <button className="capture-button" onClick={goToResult}>Finish <Heart /></button>
@@ -353,8 +515,8 @@ function App() {
         {screen === 'result' && (
           <motion.section className="result-screen" key="result" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
             <header className="booth-header">
-              <button className="brand" onClick={() => setScreen('home')}>TOGETHER.</button>
-              <button className="leave" onClick={() => setScreen('home')}>New session</button>
+              <button className="brand" onClick={leaveSession}>TOGETHER.</button>
+              <button className="leave" onClick={leaveSession}>New session</button>
             </header>
             <div className="result-layout">
               <div className="result-copy">
